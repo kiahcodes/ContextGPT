@@ -1,22 +1,19 @@
-import { useEffect } from 'react';
-import { Link, useNavigate, useParams } from 'react-router-dom';
+import { useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { useSessionsStore, useAuthStore } from '../store';
 import { Button } from './ui/button';
 import { ScrollArea } from './ui/scroll-area';
 import { Input } from './ui/input';
-import { Badge } from './ui/badge';
 import {
   MessageSquare,
   Plus,
   Trash2,
   Settings,
-  LogOut,
-  FileText,
   Activity,
   X
 } from 'lucide-react';
-import { useState } from 'react';
 import { cn } from '../lib/utils';
+import { ContextGPTLogo } from './ContextGPTLogo';
 
 interface SidebarProps {
   isOpen: boolean;
@@ -25,10 +22,12 @@ interface SidebarProps {
 
 export function Sidebar({ isOpen, onToggle }: SidebarProps) {
   const navigate = useNavigate();
+  const location = useLocation();
   const { sessionId } = useParams();
   const { sessions, currentSession, loadSessions, createSession, deleteSession, setCurrentSession } = useSessionsStore();
-  const { user, logout } = useAuthStore();
+  const { user } = useAuthStore();
   const [isCreating, setIsCreating] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
 
   useEffect(() => {
     loadSessions();
@@ -51,11 +50,6 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
     await deleteSession(id);
   };
 
-  const handleLogout = async () => {
-    await logout();
-    navigate('/login');
-  };
-
   const formatDate = (dateString: string) => {
     const date = new Date(dateString);
     const now = new Date();
@@ -67,6 +61,19 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
     if (days < 7) return `${days} days ago`;
     return date.toLocaleDateString();
   };
+
+  const normalizedSearchQuery = searchQuery.trim().toLowerCase();
+  const filteredSessions = normalizedSearchQuery
+    ? sessions.filter((session) => {
+      const searchableText = [
+        session.title,
+        formatDate(session.updatedAt),
+        `${session.messageCount} messages`,
+      ].join(' ').toLowerCase();
+
+      return searchableText.includes(normalizedSearchQuery);
+    })
+    : sessions;
 
   return (
     <>
@@ -85,12 +92,7 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
       >
         <div className="p-4 border-b border-border">
           <div className="flex items-center justify-between mb-4">
-            <div className="flex items-center gap-3">
-              <div className="bg-primary p-2 rounded-lg shadow-sm">
-                <MessageSquare className="h-5 w-5 text-primary-foreground" />
-              </div>
-              <h1 className="text-lg font-bold text-foreground">ContextGPT</h1>
-            </div>
+            <ContextGPTLogo />
             <Button variant="ghost" size="icon" className="lg:hidden" onClick={onToggle}>
               <X className="h-5 w-5" />
             </Button>
@@ -104,6 +106,31 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
             <Plus className="mr-2 h-4 w-4" />
             New Chat
           </Button>
+
+          <nav className="mt-3 grid gap-2">
+            {[
+              { to: '/monitoring', label: 'Monitor', icon: Activity },
+            ].map((item) => {
+              const Icon = item.icon;
+              const isActive = location.pathname === item.to;
+
+              return (
+                <Link
+                  key={item.to}
+                  to={item.to}
+                  className={cn(
+                    "flex items-center justify-center gap-2 rounded-md border px-3 py-2 text-sm transition-colors",
+                    isActive
+                      ? "border-primary/40 bg-primary/10 text-primary"
+                      : "border-border text-muted-foreground hover:bg-accent hover:text-foreground"
+                  )}
+                >
+                  <Icon className="h-4 w-4" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
         </div>
 
         <ScrollArea className="flex-1">
@@ -111,12 +138,18 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
             <div className="px-2 py-2">
               <Input
                 placeholder="Search chats..."
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
                 className="text-sm"
               />
             </div>
 
             <div className="mt-4 space-y-1">
-              {sessions.map((session) => (
+              {filteredSessions.length === 0 ? (
+                <div className="px-3 py-8 text-center text-sm text-muted-foreground">
+                  {sessions.length === 0 ? 'No chats yet' : 'No chats match your search'}
+                </div>
+              ) : filteredSessions.map((session) => (
                 <Link
                   key={session.id}
                   to={`/chat/${session.id}`}
@@ -162,50 +195,23 @@ export function Sidebar({ isOpen, onToggle }: SidebarProps) {
         </ScrollArea>
 
         <div className="border-t border-border p-4">
-          <div className="space-y-1 mb-4">
-            <Link
-              to="/files"
-              className="flex items-center gap-3 px-3 py-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
-            >
-              <FileText className="h-4 w-4" />
-              <span className="text-sm">Files</span>
-            </Link>
-            <Link
-              to="/monitoring"
-              className="flex items-center gap-3 px-3 py-2 rounded-lg text-muted-foreground hover:text-foreground hover:bg-accent transition-colors"
-            >
-              <Activity className="h-4 w-4" />
-              <span className="text-sm">Monitoring</span>
-            </Link>
-          </div>
-
           <div className="flex items-center gap-3 p-2 rounded-lg bg-accent/50">
             <div className="w-8 h-8 rounded-full bg-primary flex items-center justify-center text-primary-foreground text-sm font-medium">
               {user?.name.charAt(0)}
             </div>
             <div className="flex-1 min-w-0">
               <p className="text-sm font-medium text-foreground truncate">{user?.name}</p>
-              <Badge variant="secondary" className="text-xs">
-                {user?.role}
-              </Badge>
             </div>
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            <Link to="/settings" className="flex-1">
-              <Button variant="ghost" size="sm" className="w-full">
-                <Settings className="mr-2 h-4 w-4" />
-                Settings
+            <Link to="/settings">
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 text-muted-foreground hover:text-foreground"
+                aria-label="Settings"
+              >
+                <Settings className="h-4 w-4" />
               </Button>
             </Link>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleLogout}
-              className="text-muted-foreground hover:text-destructive"
-            >
-              <LogOut className="h-4 w-4" />
-            </Button>
           </div>
         </div>
       </aside>

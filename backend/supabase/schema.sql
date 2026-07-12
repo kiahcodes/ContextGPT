@@ -46,6 +46,15 @@ create table if not exists chat_sessions (
     constraint chat_sessions_status_check check (status in ('active','archived','deleted'))
 );
 
+create table if not exists password_reset_tokens (
+    id uuid primary key default gen_random_uuid(),
+    user_id uuid not null references users(id) on delete cascade,
+    token_hash text unique not null,
+    expires_at timestamptz not null,
+    used_at timestamptz,
+    created_at timestamptz not null default now()
+);
+
 create table if not exists chat_messages (
     id uuid primary key default gen_random_uuid(),
     session_id uuid not null references chat_sessions(id) on delete cascade,
@@ -94,6 +103,7 @@ create index if not exists idx_chat_messages_session_created on chat_messages(se
 create index if not exists idx_session_context_files_session on session_context_files(session_id);
 create index if not exists idx_session_context_files_file_selected on session_context_files(file_id, is_selected);
 create index if not exists idx_company_files_loaded on company_files(is_loaded);
+create index if not exists idx_password_reset_tokens_hash on password_reset_tokens(token_hash);
 
 create or replace view company_file_usage as
 select
@@ -109,4 +119,3 @@ group by f.id, f.original_filename, f.is_loaded, f.token_count;
 -- Local demo credentials after running backend/scripts/create_demo_user.py:
 -- email: user@company.com
 -- password: demo
-

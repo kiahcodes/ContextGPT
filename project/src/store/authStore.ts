@@ -6,18 +6,26 @@ interface AuthState {
   user: User | null;
   isLoading: boolean;
   error: string | null;
+  resetLink: string | null;
+  resetToken: string | null;
   login: (email: string, password: string) => Promise<void>;
   signup: (email: string, password: string, name: string) => Promise<void>;
+  forgotPassword: (email: string) => Promise<void>;
+  resetPassword: (token: string, password: string) => Promise<void>;
+  updateProfile: (name: string, email: string) => Promise<void>;
   logout: () => Promise<void>;
   checkAuth: () => Promise<void>;
+  clearAuthMessages: () => void;
 }
 
 export const useAuthStore = create<AuthState>((set) => ({
   user: null,
   isLoading: false,
   error: null,
+  resetLink: null,
+  resetToken: null,
   login: async (email, password) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true, error: null, resetLink: null, resetToken: null });
     try {
       const user = await api.login(email, password);
       set({ user, isLoading: false });
@@ -28,9 +36,46 @@ export const useAuthStore = create<AuthState>((set) => ({
     }
   },
   signup: async (email, password, name) => {
-    set({ isLoading: true, error: null });
+    set({ isLoading: true, error: null, resetLink: null, resetToken: null });
     try {
       const user = await api.signup(email, password, name);
+      set({ user, isLoading: false });
+    } catch (error) {
+      const message = (error as Error).message;
+      set({ error: message, isLoading: false });
+      throw new Error(message);
+    }
+  },
+  forgotPassword: async (email) => {
+    set({ isLoading: true, error: null, resetLink: null, resetToken: null });
+    try {
+      const result = await api.forgotPassword(email);
+      set({
+        isLoading: false,
+        resetLink: result.resetUrl || null,
+        resetToken: result.resetToken || null,
+      });
+    } catch (error) {
+      const message = (error as Error).message;
+      set({ error: message, isLoading: false });
+      throw new Error(message);
+    }
+  },
+  resetPassword: async (token, password) => {
+    set({ isLoading: true, error: null });
+    try {
+      await api.resetPassword(token, password);
+      set({ isLoading: false, resetLink: null, resetToken: null });
+    } catch (error) {
+      const message = (error as Error).message;
+      set({ error: message, isLoading: false });
+      throw new Error(message);
+    }
+  },
+  updateProfile: async (name, email) => {
+    set({ isLoading: true, error: null });
+    try {
+      const user = await api.updateCurrentUser(name, email);
       set({ user, isLoading: false });
     } catch (error) {
       const message = (error as Error).message;
@@ -50,7 +95,8 @@ export const useAuthStore = create<AuthState>((set) => ({
     } catch {
       set({ user: null, isLoading: false });
     }
-  }
+  },
+  clearAuthMessages: () => set({ error: null, resetLink: null, resetToken: null })
 }));
 
 interface SessionsState {
@@ -64,7 +110,7 @@ interface SessionsState {
   deleteSession: (id: string) => Promise<void>;
   setCurrentSession: (session: Session | null) => void;
   loadMessages: (sessionId: string) => Promise<void>;
-  sendMessage: (sessionId: string, content: string) => Promise<void>;
+  sendMessage: (sessionId: string, content: string, selectedFileIds?: string[]) => Promise<void>;
 }
 
 export const useSessionsStore = create<SessionsState>((set) => ({
@@ -96,8 +142,8 @@ export const useSessionsStore = create<SessionsState>((set) => ({
     const messages = await api.getSessionMessages(sessionId);
     set({ messages, isLoading: false });
   },
-  sendMessage: async (sessionId, content) => {
-    const message = await api.sendMessage(sessionId, content);
+  sendMessage: async (sessionId, content, selectedFileIds) => {
+    const message = await api.sendMessage(sessionId, content, selectedFileIds);
     set((state) => ({ messages: [...state.messages, message] }));
   }
 }));
@@ -109,7 +155,6 @@ interface FilesState {
   error: string | null;
   loadFiles: () => Promise<void>;
   uploadFile: (file: File) => Promise<void>;
-  processFile: (id: string) => Promise<void>;
   loadFile: (id: string) => Promise<void>;
   unloadFile: (id: string) => Promise<void>;
   deleteFile: (id: string) => Promise<void>;
@@ -137,18 +182,6 @@ export const useFilesStore = create<FilesState>((set) => ({
     try {
       const newFile = await api.uploadFile(file);
       set((state) => ({ files: [newFile, ...state.files] }));
-    } catch (error) {
-      set({ error: (error as Error).message });
-      throw error;
-    }
-  },
-  processFile: async (id) => {
-    set({ error: null });
-    try {
-      const file = await api.processFile(id);
-      set((state) => ({
-        files: state.files.map(f => f.id === id ? file : f)
-      }));
     } catch (error) {
       set({ error: (error as Error).message });
       throw error;
@@ -202,10 +235,21 @@ export const useFilesStore = create<FilesState>((set) => ({
   },
   toggleSessionFile: async (sessionId, fileId) => {
     set({ error: null });
+    if (sessionId === 'default') {
+      set((state) => ({
+        sessionFiles: state.sessionFiles.map(f => (
+          f.id === fileId ? { ...f, isSelected: !f.isSelected } : f
+        ))
+      }));
+      return;
+    }
+
     try {
       const file = await api.toggleSessionContextFile(sessionId, fileId);
+      const sessionFiles = await api.getSessionContextFiles(sessionId);
       set((state) => ({
-        sessionFiles: state.sessionFiles.map(f => f.id === fileId ? file : f)
+        sessionFiles,
+        files: state.files.map(f => f.id === fileId ? file : f)
       }));
     } catch (error) {
       set({ error: (error as Error).message });
@@ -218,6 +262,7 @@ interface MetricsState {
   currentMetrics: GPUMetrics | null;
   metricsHistory: GPUMetrics[];
   isLoading: boolean;
+  error: string | null;
   loadCurrentMetrics: () => Promise<void>;
   loadMetricsHistory: () => Promise<void>;
 }
@@ -226,13 +271,24 @@ export const useMetricsStore = create<MetricsState>((set) => ({
   currentMetrics: null,
   metricsHistory: [],
   isLoading: false,
+  error: null,
   loadCurrentMetrics: async () => {
-    const currentMetrics = await api.getCurrentMetrics();
-    set({ currentMetrics });
+    try {
+      const currentMetrics = await api.getCurrentMetrics();
+      set({ currentMetrics, error: null });
+    } catch (error) {
+      set({ error: (error as Error).message });
+      throw error;
+    }
   },
   loadMetricsHistory: async () => {
-    set({ isLoading: true });
-    const metricsHistory = await api.getMetricsHistory();
-    set({ metricsHistory, isLoading: false });
+    set({ isLoading: true, error: null });
+    try {
+      const metricsHistory = await api.getMetricsHistory();
+      set({ metricsHistory, isLoading: false });
+    } catch (error) {
+      set({ error: (error as Error).message, isLoading: false });
+      throw error;
+    }
   }
 }));

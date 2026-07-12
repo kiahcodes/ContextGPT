@@ -1,14 +1,14 @@
 import { useEffect, useState } from 'react';
+import { Link } from 'react-router-dom';
 import { useFilesStore } from '../store';
 import { Checkbox } from './ui/checkbox';
 import { Badge } from './ui/badge';
+import { Button } from './ui/button';
 import { ScrollArea } from './ui/scroll-area';
-import { Progress } from './ui/progress';
 import {
   FileText,
   FileCode,
   FileSpreadsheet,
-  AlertTriangle,
   Loader2,
   FileIcon
 } from 'lucide-react';
@@ -17,6 +17,7 @@ import type { SessionContextFile } from '../api';
 
 interface ContextFilesPanelProps {
   sessionId: string;
+  className?: string;
 }
 
 const fileTypeIcons: Record<string, React.ElementType> = {
@@ -39,6 +40,8 @@ const fileTypeColors: Record<string, string> = {
   csv: 'text-emerald-500'
 };
 
+const FILE_USAGE_REFRESH_INTERVAL_MS = 3000;
+
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -50,30 +53,32 @@ function formatNumber(num: number): string {
   return num.toString();
 }
 
-export function ContextFilesPanel({ sessionId }: ContextFilesPanelProps) {
+export function ContextFilesPanel({ sessionId, className }: ContextFilesPanelProps) {
   const { sessionFiles, loadSessionFiles, toggleSessionFile, isLoading } = useFilesStore();
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const contextSessionId = sessionId && sessionId !== 'default' ? sessionId : 'default';
 
   useEffect(() => {
-    if (sessionId && sessionId !== 'default') {
-      loadSessionFiles(sessionId);
-    } else {
-      // Load default files for new sessions
-      loadSessionFiles('default');
+    loadSessionFiles(contextSessionId);
+
+    if (contextSessionId === 'default') {
+      return;
     }
-  }, [sessionId, loadSessionFiles]);
+
+    const interval = setInterval(() => {
+      loadSessionFiles(contextSessionId).catch(() => undefined);
+    }, FILE_USAGE_REFRESH_INTERVAL_MS);
+
+    return () => clearInterval(interval);
+  }, [contextSessionId, loadSessionFiles]);
 
   const selectedFiles = sessionFiles.filter(f => f.isSelected);
-  const selectedTokens = selectedFiles.reduce((sum, f) => sum + f.tokenCount, 0);
-  const maxTokens = 128000;
-  const tokenPercentage = (selectedTokens / maxTokens) * 100;
-  const isOverLimit = selectedTokens > 100000;
 
   const handleToggle = async (file: SessionContextFile) => {
     if (!file.isGloballyLoaded) return;
     setTogglingId(file.id);
     try {
-      await toggleSessionFile(sessionId, file.id);
+      await toggleSessionFile(contextSessionId, file.id);
     } finally {
       setTogglingId(null);
     }
@@ -82,39 +87,23 @@ export function ContextFilesPanel({ sessionId }: ContextFilesPanelProps) {
   const isLoadingFiles = isLoading && sessionFiles.length === 0;
 
   return (
-    <div className="flex flex-col h-full">
+    <div className={cn("flex flex-col h-full min-h-0", className)}>
       <div className="p-4 border-b border-border">
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-semibold text-foreground">Context Files</h3>
-          <Badge variant="secondary" className="text-xs">
-            {selectedFiles.length}/{sessionFiles.length}
-          </Badge>
+          <div className="flex items-center gap-2">
+            <Button asChild variant="outline" size="sm" className="h-7 px-2 text-xs">
+              <Link to="/files">Load or Add Files</Link>
+            </Button>
+            <Badge variant="secondary" className="text-xs">
+              {selectedFiles.length}/{sessionFiles.length}
+            </Badge>
+          </div>
         </div>
 
-        <div className="space-y-2">
-          <div className="flex items-center justify-between text-sm">
-            <span className="text-muted-foreground">Context Usage</span>
-            <span className={cn(
-              "font-medium",
-              isOverLimit ? "text-destructive" : "text-foreground"
-            )}>
-              {formatNumber(selectedTokens)}/{formatNumber(maxTokens)}
-            </span>
-          </div>
-          <Progress
-            value={tokenPercentage}
-            className={cn(
-              "h-2",
-              isOverLimit && "[&>div]:bg-destructive"
-            )}
-          />
-          {isOverLimit && (
-            <div className="flex items-center gap-2 text-xs text-destructive">
-              <AlertTriangle className="h-3 w-3" />
-              <span>Exceeds 100k token limit</span>
-            </div>
-          )}
-        </div>
+        <p className="text-xs text-muted-foreground">
+          Select loaded files for this chat context.
+        </p>
       </div>
 
       <ScrollArea className="flex-1">
@@ -156,6 +145,8 @@ export function ContextFilesPanel({ sessionId }: ContextFilesPanelProps) {
                       <span>{formatNumber(file.tokenCount)} tokens</span>
                       <span className="text-border">·</span>
                       <span>{formatBytes(file.size)}</span>
+                      <span className="text-border">·</span>
+                      <span>{file.usageCount} users</span>
                     </div>
                   </div>
 
@@ -164,16 +155,16 @@ export function ContextFilesPanel({ sessionId }: ContextFilesPanelProps) {
                       <Loader2 className="h-4 w-4 animate-spin text-primary" />
                     )}
                     {file.status === 'processing' ? (
-                      <Badge className="text-xs bg-yellow-500/10 text-yellow-600 border-yellow-500/20">
-                        Processing
+                      <Badge className="text-xs bg-blue-500/10 text-blue-500 border-blue-500/20">
+                        Loading
                       </Badge>
                     ) : !file.isGloballyLoaded ? (
                       <Badge variant="secondary" className="text-xs">
-                        Unloaded
+                        Not loaded
                       </Badge>
                     ) : (
                       <Badge className="text-xs bg-green-500/10 text-green-600 border-green-500/20">
-                        Ready
+                        Loaded
                       </Badge>
                     )}
                   </div>
@@ -186,7 +177,7 @@ export function ContextFilesPanel({ sessionId }: ContextFilesPanelProps) {
 
       <div className="p-3 border-t border-border">
         <p className="text-xs text-muted-foreground text-center">
-          Process and load files from Files before selecting them here
+          Load files to select them here
         </p>
       </div>
     </div>

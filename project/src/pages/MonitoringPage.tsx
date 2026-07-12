@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useMetricsStore } from '../store';
 import { Card, CardContent, CardHeader, CardTitle } from '../components/ui/card';
-import { Badge } from '../components/ui/badge';
 import { Button } from '../components/ui/button';
+import { AppBackButton } from '../components/AppBackButton';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../components/ui/tabs';
 import {
   Select,
@@ -32,9 +32,13 @@ import {
   Timer,
   TrendingUp,
   Zap,
+  Loader2,
+  AlertCircle,
   RefreshCw
 } from 'lucide-react';
 import type { GPUMetrics } from '../api';
+
+const METRICS_REFRESH_INTERVAL_MS = 3000;
 
 function formatBytes(bytes: number): string {
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
@@ -80,46 +84,61 @@ function StatCard({
 }
 
 export function MonitoringPage() {
-  const { currentMetrics, metricsHistory, loadCurrentMetrics, loadMetricsHistory } = useMetricsStore();
+  const { currentMetrics, metricsHistory, isLoading, error, loadCurrentMetrics, loadMetricsHistory } = useMetricsStore();
   const [timeRange, setTimeRange] = useState('1h');
-  const [autoRefresh, setAutoRefresh] = useState(true);
+  const autoRefresh = true;
 
-  useEffect(() => {
-    loadCurrentMetrics();
-    loadMetricsHistory();
+  const refreshMetrics = useCallback(async () => {
+    await Promise.all([loadCurrentMetrics(), loadMetricsHistory()]);
   }, [loadCurrentMetrics, loadMetricsHistory]);
 
   useEffect(() => {
+    refreshMetrics().catch(() => undefined);
+  }, [refreshMetrics]);
+
+  useEffect(() => {
     if (autoRefresh) {
-      const interval = setInterval(loadCurrentMetrics, 5000);
+      const interval = setInterval(() => {
+        refreshMetrics().catch(() => undefined);
+      }, METRICS_REFRESH_INTERVAL_MS);
       return () => clearInterval(interval);
     }
-  }, [autoRefresh, loadCurrentMetrics]);
+  }, [autoRefresh, refreshMetrics]);
 
-  const chartData = metricsHistory.map((m, i) => ({
+  const validMetricsHistory = metricsHistory.filter(
+    (m) => m.gpuName.toLowerCase() !== 'offline' && m.totalVRAM > 0
+  );
+
+  const chartData = validMetricsHistory.map((m, i) => ({
     time: formatTime(m.timestamp),
-    vram: Math.round(m.usedVRAM / 1024),
-    kvCache: Math.round(m.kvCacheMemory / 1024),
-    tps: m.tokensPerSecond.toFixed(1),
-    sessions: m.activeSessions,
+    vram: Number((m.usedVRAM / 1024 ** 3).toFixed(2)),
+    kvCache: Number((m.kvCacheMemory / 1024 ** 3).toFixed(2)),
+    tps: Number(m.tokensPerSecond.toFixed(1)),
+    requests: m.activeRequests,
     index: i
   }));
 
-  const latestMetrics: GPUMetrics | null = currentMetrics || (metricsHistory.length > 0 ? metricsHistory[metricsHistory.length - 1] : null);
+  const latestMetrics: GPUMetrics | null = currentMetrics || (validMetricsHistory.length > 0 ? validMetricsHistory[validMetricsHistory.length - 1] : null);
+  const vramUsagePercent = latestMetrics
+    ? ((latestMetrics.usedVRAM / latestMetrics.totalVRAM) * 100).toFixed(1)
+    : '0.0';
 
   return (
     <div className="min-h-screen bg-background">
       <div className="border-b border-border bg-card/50 backdrop-blur-sm sticky top-0 z-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="py-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-bold text-foreground">System Monitoring</h1>
-                <p className="text-sm text-muted-foreground mt-1">
-                  Real-time GPU performance metrics
-                </p>
+          <div className="py-5">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-center gap-3">
+                <AppBackButton />
+                <div className="min-w-0">
+                  <h1 className="truncate text-2xl font-bold leading-7 text-foreground">System Monitoring</h1>
+                  <p className="text-sm text-muted-foreground mt-1">
+                    Live vLLM performance and system metrics
+                  </p>
+                </div>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex shrink-0 flex-wrap items-center gap-3 pl-12 sm:pl-0">
                 <Select value={timeRange} onValueChange={setTimeRange}>
                   <SelectTrigger className="w-32">
                     <SelectValue />
@@ -134,20 +153,16 @@ export function MonitoringPage() {
                   variant="outline"
                   size="sm"
                   onClick={() => {
-                    loadCurrentMetrics();
-                    loadMetricsHistory();
+                    refreshMetrics().catch(() => undefined);
                   }}
+                  disabled={isLoading}
                 >
-                  <RefreshCw className="mr-2 h-4 w-4" />
+                  {isLoading ? (
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  ) : (
+                    <RefreshCw className="mr-2 h-4 w-4" />
+                  )}
                   Refresh
-                </Button>
-                <Button
-                  variant={autoRefresh ? "default" : "outline"}
-                  size="sm"
-                  onClick={() => setAutoRefresh(!autoRefresh)}
-                >
-                  <Activity className="mr-2 h-4 w-4" />
-                  {autoRefresh ? 'Live' : 'Paused'}
                 </Button>
               </div>
             </div>
@@ -156,6 +171,15 @@ export function MonitoringPage() {
       </div>
 
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
+        {error && (
+          <Card className="mb-6 border-destructive/40 bg-destructive/5">
+            <CardContent className="flex items-center gap-3 p-4 text-sm text-destructive">
+              <AlertCircle className="h-4 w-4" />
+              <span>{error}</span>
+            </CardContent>
+          </Card>
+        )}
+
         {/* System info */}
         {latestMetrics && (
           <Card className="mb-8 bg-gradient-to-r from-card via-accent/30 to-card border">
@@ -168,27 +192,13 @@ export function MonitoringPage() {
                   <div>
                     <p className="text-xs text-muted-foreground uppercase tracking-wider">GPU</p>
                     <h2 className="text-xl font-bold text-foreground">{latestMetrics.gpuName}</h2>
-                    <div className="flex items-center gap-2 mt-1">
-                      <Badge className="bg-green-500/10 text-green-600 border-green-500/20">
-                        Online
-                      </Badge>
-                      <span className="text-sm text-muted-foreground">
-                        {autoRefresh && (
-                          <span className="flex items-center gap-1">
-                            <span className="relative flex h-2 w-2">
-                              <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-green-400 opacity-75" />
-                              <span className="relative inline-flex rounded-full h-2 w-2 bg-green-500" />
-                            </span>
-                            Connected
-                          </span>
-                        )}
-                      </span>
-                    </div>
                   </div>
                 </div>
                 <div className="text-right">
                   <p className="text-xs text-muted-foreground">Total VRAM</p>
-                  <p className="text-3xl font-bold text-foreground">{formatBytes(latestMetrics.totalVRAM)}</p>
+                  <p className="text-3xl font-bold text-foreground">
+                    {formatBytes(latestMetrics.totalVRAM)}
+                  </p>
                 </div>
               </div>
             </CardContent>
@@ -202,13 +212,14 @@ export function MonitoringPage() {
               icon={HardDrive}
               title="VRAM Usage"
               value={`${formatBytes(latestMetrics.usedVRAM)}`}
-              subValue={`${((latestMetrics.usedVRAM / latestMetrics.totalVRAM) * 100).toFixed(1)}%`}
+              subValue={`${vramUsagePercent}%`}
               color="text-purple-500"
             />
             <StatCard
               icon={Server}
-              title="Active Sessions"
-              value={latestMetrics.activeSessions}
+              title="Current Requests"
+              value={latestMetrics.activeRequests}
+              subValue={`${latestMetrics.runningRequests} running / ${latestMetrics.waitingRequests} waiting`}
               color="text-green-500"
             />
             <StatCard
@@ -231,7 +242,7 @@ export function MonitoringPage() {
           <TabsList>
             <TabsTrigger value="vram">VRAM Usage</TabsTrigger>
             <TabsTrigger value="tokens">Token Generation</TabsTrigger>
-            <TabsTrigger value="sessions">Sessions</TabsTrigger>
+            <TabsTrigger value="requests">Requests</TabsTrigger>
             <TabsTrigger value="cache">Cache Stats</TabsTrigger>
           </TabsList>
 
@@ -338,12 +349,12 @@ export function MonitoringPage() {
             </Card>
           </TabsContent>
 
-          <TabsContent value="sessions">
+          <TabsContent value="requests">
             <Card>
               <CardHeader>
                 <CardTitle className="flex items-center gap-2">
                   <Server className="h-5 w-5 text-green-500" />
-                  Active Sessions
+                  vLLM Active Requests
                 </CardTitle>
               </CardHeader>
               <CardContent>
@@ -371,10 +382,10 @@ export function MonitoringPage() {
                         itemStyle={{ color: 'hsl(var(--foreground))' }}
                       />
                       <Bar
-                        dataKey="sessions"
+                        dataKey="requests"
                         fill="#10b981"
                         radius={[4, 4, 0, 0]}
-                        name="Sessions"
+                        name="Requests"
                       />
                     </BarChart>
                   </ResponsiveContainer>
@@ -410,16 +421,16 @@ export function MonitoringPage() {
                     <CardHeader>
                       <CardTitle className="flex items-center gap-2">
                         <Zap className="h-5 w-5 text-yellow-600" />
-                        Context Tokens Loaded
+                        vLLM Token Counters
                       </CardTitle>
                     </CardHeader>
                     <CardContent>
                       <div className="text-center py-8">
                         <p className="text-5xl font-bold text-foreground">
-                          {latestMetrics.loadedContextTokens.toLocaleString()}
+                          {latestMetrics.generationTokensTotal.toLocaleString()}
                         </p>
                         <p className="text-sm text-muted-foreground mt-2">
-                          tokens in current context
+                          generated tokens total, {latestMetrics.promptTokensTotal.toLocaleString()} prompt tokens
                         </p>
                       </div>
                     </CardContent>

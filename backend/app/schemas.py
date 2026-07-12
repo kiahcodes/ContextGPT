@@ -22,6 +22,26 @@ class AuthResponse(BaseModel):
     access_token: str
 
 
+class ForgotPasswordRequest(BaseModel):
+    email: EmailStr
+
+
+class ForgotPasswordResponse(BaseModel):
+    message: str
+    resetToken: str | None = None
+    resetUrl: str | None = None
+
+
+class ResetPasswordRequest(BaseModel):
+    token: str
+    password: str
+
+
+class UserProfileUpdate(BaseModel):
+    name: str
+    email: EmailStr
+
+
 class SessionOut(BaseModel):
     id: str
     title: str
@@ -46,6 +66,7 @@ class MessageOut(BaseModel):
 class ChatRequest(BaseModel):
     sessionId: str
     content: str
+    selectedFileIds: list[str] | None = None
 
 
 class ContextFileOut(BaseModel):
@@ -71,10 +92,14 @@ class MetricsOut(BaseModel):
     freeVRAM: float
     modelMemory: float
     kvCacheMemory: float
+    runningRequests: int = 0
+    waitingRequests: int = 0
+    activeRequests: int = 0
     activeSessions: int
+    promptTokensTotal: int = 0
+    generationTokensTotal: int = 0
     loadedContextTokens: int
     prefixCacheHitRate: float
     tokensPerSecond: float
     averageLatency: float
     timestamp: datetime
-

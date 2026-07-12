@@ -6,6 +6,12 @@ export interface User {
   avatar?: string;
 }
 
+export interface ForgotPasswordResponse {
+  message: string;
+  resetToken?: string;
+  resetUrl?: string;
+}
+
 export interface Session {
   id: string;
   title: string;
@@ -46,18 +52,18 @@ export interface GPUMetrics {
   freeVRAM: number;
   modelMemory: number;
   kvCacheMemory: number;
+  runningRequests: number;
+  waitingRequests: number;
+  activeRequests: number;
   activeSessions: number;
+  promptTokensTotal: number;
+  generationTokensTotal: number;
   loadedContextTokens: number;
   prefixCacheHitRate: number;
   tokensPerSecond: number;
   averageLatency: number;
   timestamp: string;
+  isStale?: boolean;
+  staleReason?: string;
+  lastSuccessfulTimestamp?: string;
 }
-
-export interface MetricsHistory {
-  timestamp: string;
-  usedVRAM: number;
-  kvCacheMemory: number;
-  tokensPerSecond: number;
-  activeSessions: number;
-}[]

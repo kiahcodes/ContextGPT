@@ -4,6 +4,7 @@ import { Button } from '../components/ui/button';
 import { Input } from '../components/ui/input';
 import { Badge } from '../components/ui/badge';
 import { Card, CardContent } from '../components/ui/card';
+import { AppBackButton } from '../components/AppBackButton';
 import {
   Table,
   TableBody,
@@ -33,7 +34,6 @@ import {
   FileSpreadsheet,
   MoreHorizontal,
   Trash2,
-  Play,
   CheckCircle,
   XCircle,
   Loader2,
@@ -84,14 +84,14 @@ function formatDate(dateString: string): string {
 }
 
 const statusConfig = {
-  pending: { className: 'bg-yellow-500/10 text-yellow-600 border-yellow-500/20', label: 'Pending' },
-  processing: { className: 'bg-blue-500/10 text-blue-500 border-blue-500/20', label: 'Processing' },
-  ready: { className: 'bg-green-500/10 text-green-600 border-green-500/20', label: 'Ready' },
+  pending: { className: 'bg-muted text-muted-foreground border-border', label: 'Not loaded' },
+  processing: { className: 'bg-blue-500/10 text-blue-500 border-blue-500/20', label: 'Loading' },
+  ready: { className: 'bg-muted text-muted-foreground border-border', label: 'Not loaded' },
   error: { className: 'bg-destructive/10 text-destructive border-destructive/20', label: 'Error' }
 };
 
 export function FilesPage() {
-  const { files, loadFiles, uploadFile, processFile, loadFile, unloadFile, deleteFile, isLoading, error } = useFilesStore();
+  const { files, loadFiles, uploadFile, loadFile, unloadFile, deleteFile, isLoading, error } = useFilesStore();
   const [searchQuery, setSearchQuery] = useState('');
   const [sortField, setSortField] = useState<keyof ContextFile>('lastUpdated');
   const [sortAsc, setSortAsc] = useState(false);
@@ -127,17 +127,6 @@ export function FilesPage() {
       if (fileInputRef.current) {
         fileInputRef.current.value = '';
       }
-    }
-  };
-
-  const handleProcess = async (fileId: string) => {
-    setActionInProgress(fileId);
-    try {
-      await processFile(fileId);
-    } catch {
-      // Error is displayed from the files store.
-    } finally {
-      setActionInProgress(null);
     }
   };
 
@@ -189,21 +178,24 @@ export function FilesPage() {
 
   const totalSize = files.reduce((sum, f) => sum + f.size, 0);
   const loadedCount = files.filter(f => f.isGloballyLoaded).length;
-  const readyCount = files.filter(f => f.status === 'ready').length;
+  const unloadedCount = files.length - loadedCount;
 
   return (
     <div className="min-h-screen bg-background">
       <div className="border-b border-border bg-card/50 backdrop-blur-sm sticky top-0 z-10">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
-          <div className="py-6">
-            <div className="flex items-center justify-between">
-              <div>
-                <h1 className="text-2xl font-bold text-foreground">Context Files</h1>
-                <p className="text-sm text-muted-foreground mt-1">
-                  Upload and manage files for AI context
-                </p>
+          <div className="py-5">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex min-w-0 items-center gap-3">
+                <AppBackButton />
+                <div className="min-w-0">
+                  <h1 className="truncate text-2xl font-bold leading-7 text-foreground">Context Files</h1>
+                  <p className="text-sm text-muted-foreground mt-1">
+                    Upload and manage files for context
+                  </p>
+                </div>
               </div>
-              <div className="flex items-center gap-3">
+              <div className="flex shrink-0 flex-wrap items-center gap-3 pl-12 sm:pl-0">
                 <Button
                   variant="outline"
                   size="sm"
@@ -247,8 +239,8 @@ export function FilesPage() {
           </Card>
           <Card>
             <CardContent className="p-4">
-              <p className="text-sm text-muted-foreground">Ready</p>
-              <p className="text-3xl font-bold text-green-600">{readyCount}</p>
+              <p className="text-sm text-muted-foreground">Not Loaded</p>
+              <p className="text-3xl font-bold text-muted-foreground">{unloadedCount}</p>
             </CardContent>
           </Card>
           <Card>
@@ -320,7 +312,7 @@ export function FilesPage() {
                       onClick={() => handleSort('usageCount')}
                       className="flex items-center gap-1 hover:text-foreground transition-colors"
                     >
-                      Usage
+                      Users
                       <ArrowUpDown className="h-3 w-3" />
                     </button>
                   </TableHead>
@@ -355,6 +347,9 @@ export function FilesPage() {
                     const Icon = fileTypeIcons[file.type] || FileText;
                     const iconColor = fileTypeColors[file.type] || 'text-muted-foreground';
                     const isProcessing = actionInProgress === file.id;
+                    const status = file.isGloballyLoaded
+                      ? { className: 'bg-green-500/10 text-green-600 border-green-500/20', label: 'Loaded' }
+                      : statusConfig[file.status];
 
                     return (
                       <TableRow
@@ -378,12 +373,12 @@ export function FilesPage() {
                         <TableCell>
                           <Badge
                             variant="outline"
-                            className={cn("font-medium", statusConfig[file.status].className)}
+                            className={cn("font-medium", status.className)}
                           >
                             {file.status === 'processing' && (
                               <Loader2 className="mr-1 h-3 w-3 animate-spin" />
                             )}
-                            {statusConfig[file.status].label}
+                            {status.label}
                           </Badge>
                         </TableCell>
                         <TableCell className="text-foreground">
@@ -419,20 +414,12 @@ export function FilesPage() {
                               </Button>
                             </DropdownMenuTrigger>
                             <DropdownMenuContent align="end" className="w-48">
-                              {file.status === 'pending' && (
-                                <DropdownMenuItem
-                                  onClick={() => handleProcess(file.id)}
-                                >
-                                  <Play className="mr-2 h-4 w-4" />
-                                  Process
-                                </DropdownMenuItem>
-                              )}
-                              {file.status === 'ready' && !file.isGloballyLoaded && (
+                              {!file.isGloballyLoaded && (
                                 <DropdownMenuItem
                                   onClick={() => handleLoad(file.id)}
                                 >
                                   <CheckCircle className="mr-2 h-4 w-4 text-green-600" />
-                                  Load to Context
+                                  Load
                                 </DropdownMenuItem>
                               )}
                               {file.isGloballyLoaded && (

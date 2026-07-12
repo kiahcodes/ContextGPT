@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import hashlib
+import secrets
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import HTTPException
@@ -69,7 +71,13 @@ def _frontend_status(row: dict[str, Any]) -> str:
     }.get(status, status)
 
 
-def file_to_api(row: dict[str, Any], usage_count: int = 0, is_selected: bool | None = None) -> dict[str, Any]:
+def file_to_api(
+    row: dict[str, Any],
+    usage_count: int = 0,
+    is_selected: bool | None = None,
+    vllm_available: bool = True,
+) -> dict[str, Any]:
+    is_loaded = bool(row.get("is_loaded")) and vllm_available
     payload = {
         "id": row["id"],
         "name": row.get("original_filename") or row.get("stored_filename") or "Untitled",
@@ -77,12 +85,12 @@ def file_to_api(row: dict[str, Any], usage_count: int = 0, is_selected: bool | N
         "status": _frontend_status(row),
         "tokenCount": row.get("token_count") or 0,
         "usageCount": usage_count,
-        "isGloballyLoaded": bool(row.get("is_loaded")),
+        "isGloballyLoaded": is_loaded,
         "lastUpdated": row.get("updated_at") or row.get("created_at"),
         "size": row.get("size_bytes") or 0,
     }
     if is_selected is not None:
-        payload["isSelected"] = is_selected
+        payload["isSelected"] = is_selected and is_loaded
     return payload
 
 
@@ -107,8 +115,70 @@ def create_user(email: str, password: str, name: str | None) -> dict[str, Any]:
     return _one(result) or {}
 
 
+def create_password_reset_token(email: str) -> str | None:
+    supabase = get_supabase()
+    row = _one(supabase.table("users").select("id").eq("email", email.lower()).eq("is_active", True).execute())
+    if not row:
+        return None
+
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    expires = datetime.now(timezone.utc) + timedelta(minutes=get_settings().password_reset_token_minutes)
+    supabase.table("password_reset_tokens").insert({
+        "user_id": row["id"],
+        "token_hash": token_hash,
+        "expires_at": expires.isoformat(),
+    }).execute()
+    return token
+
+
 def get_user(user_id: str) -> dict[str, Any]:
     row = _one(get_supabase().table("users").select("*").eq("id", user_id).eq("is_active", True).execute())
+    if not row:
+        raise HTTPException(status_code=404, detail="User not found")
+    return row
+
+
+def reset_user_password(token: str, password: str) -> None:
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    supabase = get_supabase()
+    row = _one(
+        supabase.table("password_reset_tokens")
+        .select("*")
+        .eq("token_hash", token_hash)
+        .execute()
+    )
+    if not row or row.get("used_at"):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+
+    expires_at = row.get("expires_at")
+    if not expires_at:
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+    expires = datetime.fromisoformat(str(expires_at).replace("Z", "+00:00"))
+    if expires <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=400, detail="Invalid or expired reset link")
+
+    supabase.table("users").update({
+        "password_hash": pwd_context.hash(password),
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", row["user_id"]).eq("is_active", True).execute()
+    supabase.table("password_reset_tokens").update({
+        "used_at": datetime.now(timezone.utc).isoformat(),
+    }).eq("id", row["id"]).execute()
+
+
+def update_user_profile(user_id: str, email: str, name: str) -> dict[str, Any]:
+    supabase = get_supabase()
+    normalized_email = email.lower()
+    existing = _one(supabase.table("users").select("id").eq("email", normalized_email).neq("id", user_id).execute())
+    if existing:
+        raise HTTPException(status_code=409, detail="Email is already registered")
+
+    result = supabase.table("users").update({
+        "email": normalized_email,
+        "name": name.strip() or normalized_email.split("@")[0],
+    }).eq("id", user_id).eq("is_active", True).execute()
+    row = _one(result)
     if not row:
         raise HTTPException(status_code=404, detail="User not found")
     return row
@@ -122,4 +192,3 @@ def touch_session(session_id: str, input_tokens: int = 0, output_tokens: int = 0
         "total_input_tokens": input_tokens,
         "total_output_tokens": output_tokens,
     }).eq("id", session_id).execute()
-

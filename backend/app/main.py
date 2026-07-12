@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,22 +16,37 @@ from fastapi.responses import StreamingResponse
 from .config import get_settings
 from .db import (
     authenticate_user,
+    create_password_reset_token,
     create_user,
     estimate_tokens,
     file_to_api,
     get_supabase,
     get_user,
     message_to_api,
+    reset_user_password,
     session_to_api,
+    update_user_profile,
     user_to_api,
 )
 from .file_extract import detect_file_type, extract_text
-from .schemas import AuthRequest, AuthResponse, ChatRequest, SessionCreate
+from .schemas import (
+    AuthRequest,
+    AuthResponse,
+    ChatRequest,
+    ForgotPasswordRequest,
+    ForgotPasswordResponse,
+    ResetPasswordRequest,
+    SessionCreate,
+    UserProfileUpdate,
+)
 from .security import create_access_token, get_current_user_id
 from .storage_files import download_to_temp_file, ensure_storage_bucket, list_storage_objects, remove_from_storage, upload_to_storage
 from .vllm_client import check_vllm_health, now_ms, stream_vllm_chat
+from .vllm_metrics import fetch_vllm_metrics
 
 app = FastAPI(title="ContextGPT Backend", version="1.0.0")
+logger = logging.getLogger(__name__)
+_last_vllm_metrics: dict[str, Any] | None = None
 
 
 @app.on_event("startup")
@@ -65,9 +81,34 @@ async def login(payload: AuthRequest) -> dict[str, Any]:
     return {"user": user_to_api(user), "access_token": create_access_token(user["id"])}
 
 
+@app.post("/api/auth/forgot-password", response_model=ForgotPasswordResponse)
+async def forgot_password(payload: ForgotPasswordRequest) -> dict[str, Any]:
+    token = create_password_reset_token(payload.email)
+    response: dict[str, Any] = {
+        "message": "If an account exists for that email, a password reset link has been generated.",
+    }
+    if token:
+        reset_url = f"{settings.frontend_origin.rstrip('/')}/reset-password?token={token}"
+        response.update({"resetToken": token, "resetUrl": reset_url})
+    return response
+
+
+@app.post("/api/auth/reset-password")
+async def reset_password(payload: ResetPasswordRequest) -> dict[str, bool]:
+    if len(payload.password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    reset_user_password(payload.token, payload.password)
+    return {"ok": True}
+
+
 @app.get("/api/auth/me")
 async def me(user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
     return user_to_api(get_user(user_id))
+
+
+@app.put("/api/auth/me")
+async def update_me(payload: UserProfileUpdate, user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
+    return user_to_api(update_user_profile(user_id, payload.email, payload.name))
 
 
 @app.post("/api/auth/logout")
@@ -121,6 +162,8 @@ async def chat(payload: ChatRequest, user_id: str = Depends(get_current_user_id)
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
     supabase = get_supabase()
+    if payload.selectedFileIds is not None:
+        _sync_request_context_files(payload.sessionId, payload.selectedFileIds)
     vllm_messages = _build_vllm_messages(payload.sessionId, payload.content)
     user_tokens = estimate_tokens(payload.content)
     user_message = supabase.table("chat_messages").insert({
@@ -162,7 +205,8 @@ async def list_files(_: str = Depends(get_current_user_id)) -> list[dict[str, An
     supabase = get_supabase()
     files = supabase.table("company_files").select("*").order("updated_at", desc=True).execute().data or []
     usage = _usage_counts()
-    return [file_to_api(row, usage.get(row["id"], 0)) for row in files]
+    vllm_available = await check_vllm_health()
+    return [file_to_api(row, usage.get(row["id"], 0), vllm_available=vllm_available) for row in files]
 
 
 @app.post("/api/files/upload")
@@ -189,48 +233,17 @@ async def upload_file(file: UploadFile = File(...), user_id: str = Depends(get_c
 
 @app.post("/api/files/{file_id}/process")
 async def process_file(file_id: str, _: str = Depends(get_current_user_id)) -> dict[str, Any]:
-    supabase = get_supabase()
-    row = _file(file_id)
-    supabase.table("company_files").update({"status": "processing", "updated_at": _now()}).eq("id", file_id).execute()
-    temp_path: Path | None = None
-    try:
-        temp_path = download_to_temp_file(row["file_path"], f".{row['file_type']}")
-        extracted = extract_text(temp_path, row["file_type"])
-        tokens = estimate_tokens(extracted)
-        updated = supabase.table("company_files").update({
-            "extracted_text": extracted,
-            "status": "processed",
-            "token_count": tokens,
-            "character_count": len(extracted),
-            "updated_at": _now(),
-        }).eq("id", file_id).execute().data[0]
-    except Exception as exc:
-        updated = supabase.table("company_files").update({"status": "error", "updated_at": _now()}).eq("id", file_id).execute().data[0]
-        raise HTTPException(status_code=422, detail=f"Could not process file: {exc}") from exc
-    finally:
-        if temp_path:
-            temp_path.unlink(missing_ok=True)
+    updated = _process_file(file_id)
     return file_to_api(updated, _usage_counts().get(file_id, 0))
 
 
 @app.post("/api/files/{file_id}/load")
 async def load_file(file_id: str, _: str = Depends(get_current_user_id)) -> dict[str, Any]:
+    if not await check_vllm_health():
+        raise HTTPException(status_code=503, detail="Server is not reachable.")
     row = _file(file_id)
-    if row.get("status") == "uploaded":
-        temp_path: Path | None = None
-        try:
-            temp_path = download_to_temp_file(row["file_path"], f".{row['file_type']}")
-            extracted = extract_text(temp_path, row["file_type"])
-            row = get_supabase().table("company_files").update({
-                "extracted_text": extracted,
-                "token_count": estimate_tokens(extracted),
-                "character_count": len(extracted),
-                "status": "processed",
-                "updated_at": _now(),
-            }).eq("id", file_id).execute().data[0]
-        finally:
-            if temp_path:
-                temp_path.unlink(missing_ok=True)
+    if not row.get("extracted_text"):
+        row = _process_file(file_id)
     updated = get_supabase().table("company_files").update({"is_loaded": True, "status": "loaded", "updated_at": _now()}).eq("id", file_id).execute().data[0]
     return file_to_api(updated, _usage_counts().get(file_id, 0))
 
@@ -266,58 +279,70 @@ async def get_context_files(session_id: str, user_id: str = Depends(get_current_
     _sync_storage_objects_to_company_files()
     supabase = get_supabase()
     files = supabase.table("company_files").select("*").order("updated_at", desc=True).execute().data or []
+    vllm_available = await check_vllm_health()
     selections = {}
     if session_id != "default":
         rows = supabase.table("session_context_files").select("*").eq("session_id", session_id).execute().data or []
         selections = {row["file_id"]: row["is_selected"] for row in rows}
     usage = _usage_counts()
-    return [file_to_api(row, usage.get(row["id"], 0), selections.get(row["id"], bool(row.get("is_loaded")))) for row in files]
+    return [
+        file_to_api(
+            row,
+            usage.get(row["id"], 0),
+            selections.get(row["id"], bool(row.get("is_loaded"))),
+            vllm_available=vllm_available,
+        )
+        for row in files
+    ]
 
 
 @app.post("/api/sessions/{session_id}/context-files/{file_id}/toggle")
 async def toggle_context_file(session_id: str, file_id: str, user_id: str = Depends(get_current_user_id)) -> dict[str, Any]:
     _owned_session(session_id, user_id)
+    vllm_available = await check_vllm_health()
+    if not vllm_available:
+        raise HTTPException(status_code=503, detail="vLLM server is not reachable. Start vLLM before selecting files.")
     file_row = _file(file_id)
     if not file_row.get("is_loaded"):
         raise HTTPException(status_code=400, detail="File is not globally loaded")
     supabase = get_supabase()
     existing = supabase.table("session_context_files").select("*").eq("session_id", session_id).eq("file_id", file_id).execute().data or []
-    next_selected = not existing[0]["is_selected"] if existing else False
+    next_selected = not existing[0]["is_selected"] if existing else True
     if existing:
         supabase.table("session_context_files").update({"is_selected": next_selected, "updated_at": _now()}).eq("id", existing[0]["id"]).execute()
     else:
         supabase.table("session_context_files").insert({"session_id": session_id, "file_id": file_id, "is_selected": next_selected}).execute()
-    return file_to_api(file_row, _usage_counts().get(file_id, 0), next_selected)
+    return file_to_api(file_row, _usage_counts().get(file_id, 0), next_selected, vllm_available=vllm_available)
 
 
 @app.get("/api/metrics/current")
 async def current_metrics(_: str = Depends(get_current_user_id)) -> dict[str, Any]:
-    supabase = get_supabase()
-    loaded_files = supabase.table("company_files").select("token_count").eq("is_loaded", True).execute().data or []
-    active_sessions = supabase.table("chat_sessions").select("id").eq("status", "active").execute().data or []
-    vllm_ok = await check_vllm_health()
-    now = datetime.now(timezone.utc).isoformat()
-    loaded_tokens = sum(row.get("token_count") or 0 for row in loaded_files)
-    return {
-        "gpuName": "vLLM Qwen2.5-7B-Instruct" if vllm_ok else "vLLM offline or unreachable",
-        "totalVRAM": 18 * 1024**3,
-        "usedVRAM": 11 * 1024**3 if vllm_ok else 0,
-        "freeVRAM": 7 * 1024**3 if vllm_ok else 18 * 1024**3,
-        "modelMemory": 8 * 1024**3 if vllm_ok else 0,
-        "kvCacheMemory": 3 * 1024**3 if vllm_ok else 0,
-        "activeSessions": len(active_sessions),
-        "loadedContextTokens": loaded_tokens,
-        "prefixCacheHitRate": 0.0,
-        "tokensPerSecond": 0.0,
-        "averageLatency": 0.0,
-        "timestamp": now,
-    }
+    global _last_vllm_metrics
+    try:
+        metrics = await fetch_vllm_metrics()
+    except Exception as exc:
+        if _last_vllm_metrics:
+            logger.warning("Failed to fetch vLLM metrics; returning cached sample: %s", exc)
+            return {
+                **_last_vllm_metrics,
+                "isStale": True,
+                "staleReason": "vLLM metrics are temporarily unreachable",
+                "lastSuccessfulTimestamp": _last_vllm_metrics.get("timestamp"),
+            }
+        logger.exception("Failed to fetch vLLM metrics")
+        raise HTTPException(status_code=503, detail="vLLM metrics are not reachable") from exc
+    metrics = _metrics_with_compatibility_aliases(metrics)
+    _last_vllm_metrics = metrics.copy()
+    _record_system_metrics(metrics)
+    return metrics
 
 
 @app.get("/api/metrics/history")
 async def metrics_history(_: str = Depends(get_current_user_id)) -> list[dict[str, Any]]:
-    current = await current_metrics(_)
-    return [current]
+    rows = get_supabase().table("system_metrics").select("*").order("created_at", desc=True).limit(60).execute().data or []
+    if not rows:
+        return [await current_metrics(_)]
+    return [_system_metric_to_api(row) for row in reversed(rows)]
 
 
 def _owned_session(session_id: str, user_id: str) -> dict[str, Any]:
@@ -334,12 +359,76 @@ def _file(file_id: str) -> dict[str, Any]:
     return rows[0]
 
 
+def _process_file(file_id: str) -> dict[str, Any]:
+    supabase = get_supabase()
+    row = _file(file_id)
+    supabase.table("company_files").update({"status": "processing", "updated_at": _now()}).eq("id", file_id).execute()
+    temp_path: Path | None = None
+    try:
+        temp_path = download_to_temp_file(row["file_path"], f".{row['file_type']}")
+        extracted = extract_text(temp_path, row["file_type"])
+        tokens = estimate_tokens(extracted)
+        return supabase.table("company_files").update({
+            "extracted_text": extracted,
+            "status": "processed",
+            "token_count": tokens,
+            "character_count": len(extracted),
+            "updated_at": _now(),
+        }).eq("id", file_id).execute().data[0]
+    except Exception as exc:
+        supabase.table("company_files").update({"status": "error", "updated_at": _now()}).eq("id", file_id).execute()
+        raise HTTPException(status_code=422, detail=f"Could not load file: {exc}") from exc
+    finally:
+        if temp_path:
+            temp_path.unlink(missing_ok=True)
+
+
 def _usage_counts() -> dict[str, int]:
-    rows = get_supabase().table("session_context_files").select("file_id,is_selected").eq("is_selected", True).execute().data or []
-    counts: dict[str, int] = {}
+    supabase = get_supabase()
+    rows = supabase.table("session_context_files").select("file_id,session_id").eq("is_selected", True).execute().data or []
+    session_ids = list({row["session_id"] for row in rows if row.get("session_id")})
+    if not session_ids:
+        return {}
+
+    sessions = supabase.table("chat_sessions").select("id,user_id").in_("id", session_ids).neq("status", "deleted").execute().data or []
+    session_users = {row["id"]: row["user_id"] for row in sessions if row.get("user_id")}
+    users_by_file: dict[str, set[str]] = {}
+
     for row in rows:
-        counts[row["file_id"]] = counts.get(row["file_id"], 0) + 1
-    return counts
+        user_id = session_users.get(row["session_id"])
+        if user_id:
+            users_by_file.setdefault(row["file_id"], set()).add(user_id)
+
+    return {file_id: len(user_ids) for file_id, user_ids in users_by_file.items()}
+
+
+def _sync_request_context_files(session_id: str, selected_file_ids: list[str]) -> None:
+    supabase = get_supabase()
+    selected_ids = list(dict.fromkeys(file_id for file_id in selected_file_ids if file_id))
+    valid_selected_ids: set[str] = set()
+
+    if selected_ids:
+        files = supabase.table("company_files").select("id,is_loaded").in_("id", selected_ids).execute().data or []
+        valid_selected_ids = {row["id"] for row in files if row.get("is_loaded")}
+
+    existing = supabase.table("session_context_files").select("id,file_id,is_selected").eq("session_id", session_id).execute().data or []
+    existing_by_file = {row["file_id"]: row for row in existing}
+
+    for row in existing:
+        should_select = row["file_id"] in valid_selected_ids
+        if row.get("is_selected") != should_select:
+            supabase.table("session_context_files").update({
+                "is_selected": should_select,
+                "updated_at": _now(),
+            }).eq("id", row["id"]).execute()
+
+    missing_ids = valid_selected_ids - set(existing_by_file)
+    for file_id in missing_ids:
+        supabase.table("session_context_files").insert({
+            "session_id": session_id,
+            "file_id": file_id,
+            "is_selected": True,
+        }).execute()
 
 
 def _sync_storage_objects_to_company_files() -> None:
@@ -405,6 +494,59 @@ def _touch_session_title(session_id: str, first_message: str) -> None:
     if title == "New Chat":
         updates["title"] = first_message.strip()[:60] or "New Chat"
     supabase.table("chat_sessions").update(updates).eq("id", session_id).execute()
+
+
+def _record_system_metrics(metrics: dict[str, Any]) -> None:
+    try:
+        get_supabase().table("system_metrics").insert({
+            "gpu_name": metrics["gpuName"],
+            "total_vram_gb": metrics["totalVRAM"] / 1024**3,
+            "used_vram_gb": metrics["usedVRAM"] / 1024**3,
+            "free_vram_gb": metrics["freeVRAM"] / 1024**3,
+            "model_memory_gb": metrics["modelMemory"] / 1024**3,
+            "kv_cache_memory_gb": metrics["kvCacheMemory"] / 1024**3,
+            "active_sessions": metrics["activeRequests"],
+            "loaded_files_count": 0,
+            "loaded_context_tokens": metrics["promptTokensTotal"],
+            "max_context_tokens": get_settings().max_context_tokens,
+            "prefix_cache_hit_rate": metrics["prefixCacheHitRate"],
+            "tokens_per_second": metrics["tokensPerSecond"],
+            "average_latency_ms": int(metrics["averageLatency"]),
+            "created_at": metrics["timestamp"],
+        }).execute()
+    except Exception:
+        pass
+
+
+def _metrics_with_compatibility_aliases(metrics: dict[str, Any]) -> dict[str, Any]:
+    metrics["activeSessions"] = metrics["activeRequests"]
+    metrics["loadedContextTokens"] = metrics["promptTokensTotal"]
+    return metrics
+
+
+def _system_metric_to_api(row: dict[str, Any]) -> dict[str, Any]:
+    total_vram = int(float(row.get("total_vram_gb") or 0) * 1024**3)
+    used_vram = int(float(row.get("used_vram_gb") or 0) * 1024**3)
+    free_vram = int(float(row.get("free_vram_gb") or 0) * 1024**3)
+    return {
+        "gpuName": row.get("gpu_name") or "vLLM metrics",
+        "totalVRAM": total_vram,
+        "usedVRAM": used_vram,
+        "freeVRAM": free_vram,
+        "modelMemory": int(float(row.get("model_memory_gb") or 0) * 1024**3),
+        "kvCacheMemory": int(float(row.get("kv_cache_memory_gb") or 0) * 1024**3),
+        "runningRequests": row.get("active_sessions") or 0,
+        "waitingRequests": 0,
+        "activeRequests": row.get("active_sessions") or 0,
+        "activeSessions": row.get("active_sessions") or 0,
+        "promptTokensTotal": row.get("loaded_context_tokens") or 0,
+        "generationTokensTotal": 0,
+        "loadedContextTokens": row.get("loaded_context_tokens") or 0,
+        "prefixCacheHitRate": float(row.get("prefix_cache_hit_rate") or 0),
+        "tokensPerSecond": float(row.get("tokens_per_second") or 0),
+        "averageLatency": row.get("average_latency_ms") or 0,
+        "timestamp": row.get("created_at") or _now(),
+    }
 
 
 def _now() -> str:

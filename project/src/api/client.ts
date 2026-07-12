@@ -1,4 +1,4 @@
-import type { User, Session, Message, ContextFile, SessionContextFile, GPUMetrics } from './types';
+import type { User, Session, Message, ContextFile, SessionContextFile, GPUMetrics, ForgotPasswordResponse } from './types';
 
 const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || 'http://localhost:8001/api';
 const TOKEN_KEY = 'contextgpt_access_token';
@@ -61,6 +61,20 @@ export async function signup(email: string, password: string, name?: string): Pr
   return result.user;
 }
 
+export async function forgotPassword(email: string): Promise<ForgotPasswordResponse> {
+  return request<ForgotPasswordResponse>('/auth/forgot-password', {
+    method: 'POST',
+    body: JSON.stringify({ email }),
+  });
+}
+
+export async function resetPassword(token: string, password: string): Promise<void> {
+  await request('/auth/reset-password', {
+    method: 'POST',
+    body: JSON.stringify({ token, password }),
+  });
+}
+
 export async function logout(): Promise<void> {
   await request('/auth/logout', { method: 'POST' }).catch(() => undefined);
   localStorage.removeItem(TOKEN_KEY);
@@ -77,6 +91,15 @@ export async function getCurrentUser(): Promise<User | null> {
   } catch {
     return null;
   }
+}
+
+export async function updateCurrentUser(name: string, email: string): Promise<User> {
+  const user = await request<User>('/auth/me', {
+    method: 'PUT',
+    body: JSON.stringify({ name, email }),
+  });
+  localStorage.setItem(USER_KEY, JSON.stringify(user));
+  return user;
 }
 
 export async function getSessions(): Promise<Session[]> {
@@ -98,14 +121,14 @@ export async function getSessionMessages(sessionId: string): Promise<Message[]> 
   return request<Message[]>(`/sessions/${sessionId}/messages`);
 }
 
-export async function sendMessage(sessionId: string, content: string): Promise<Message> {
+export async function sendMessage(sessionId: string, content: string, selectedFileIds?: string[]): Promise<Message> {
   return request<Message>('/chat', {
     method: 'POST',
-    body: JSON.stringify({ sessionId, content }),
+    body: JSON.stringify({ sessionId, content, selectedFileIds }),
   });
 }
 
-export async function* streamChatResponse(sessionId: string, content: string): AsyncGenerator<string> {
+export async function* streamChatResponse(sessionId: string, content: string, selectedFileIds?: string[]): AsyncGenerator<string> {
   const token = localStorage.getItem(TOKEN_KEY);
   const response = await fetch(`${API_BASE_URL}/chat`, {
     method: 'POST',
@@ -113,7 +136,7 @@ export async function* streamChatResponse(sessionId: string, content: string): A
       'Content-Type': 'application/json',
       ...(token ? { Authorization: `Bearer ${token}` } : {}),
     },
-    body: JSON.stringify({ sessionId, content }),
+    body: JSON.stringify({ sessionId, content, selectedFileIds }),
   });
 
   if (!response.ok || !response.body) {
@@ -162,10 +185,6 @@ export async function uploadFile(file: File): Promise<ContextFile> {
   });
 }
 
-export async function processFile(fileId: string): Promise<ContextFile> {
-  return request<ContextFile>(`/files/${fileId}/process`, { method: 'POST' });
-}
-
 export async function loadFile(fileId: string): Promise<ContextFile> {
   return request<ContextFile>(`/files/${fileId}/load`, { method: 'POST' });
 }
@@ -193,4 +212,3 @@ export async function getCurrentMetrics(): Promise<GPUMetrics> {
 export async function getMetricsHistory(): Promise<GPUMetrics[]> {
   return request<GPUMetrics[]>('/metrics/history');
 }
-

@@ -7,6 +7,7 @@ import { Sidebar } from '../components/Sidebar';
 import { ContextFilesPanel } from '../components/ContextFilesPanel';
 import { LiveStatsPanel } from '../components/LiveStatsPanel';
 import { ChatMessage } from '../components/ChatMessage';
+import { AppBackButton } from '../components/AppBackButton';
 import {
   PanelRightClose,
   PanelRightOpen,
@@ -22,7 +23,7 @@ export function ChatPage() {
   const { sessionId } = useParams();
   const navigate = useNavigate();
   const { sessions, currentSession, setCurrentSession, createSession, loadMessages, messages, isLoading: isLoadingMessages } = useSessionsStore();
-  const { loadSessionFiles } = useFilesStore();
+  const { sessionFiles, loadSessionFiles } = useFilesStore();
 
   const [leftSidebarOpen, setLeftSidebarOpen] = useState(true);
   const [rightSidebarOpen, setRightSidebarOpen] = useState(true);
@@ -69,6 +70,11 @@ export function ChatPage() {
     if (!inputValue.trim() || isStreaming) return;
 
     const content = inputValue.trim();
+    const selectedFileIds = sessionFiles.length > 0
+      ? sessionFiles
+        .filter((file) => file.isSelected && file.isGloballyLoaded)
+        .map((file) => file.id)
+      : undefined;
     let activeSession = currentSession;
     if (!activeSession || sessionId === 'new') {
       activeSession = await createSession(content.slice(0, 60) || 'New Chat');
@@ -103,7 +109,7 @@ export function ChatPage() {
 
     try {
       let fullContent = '';
-      for await (const chunk of streamChatResponse(activeSession.id, content)) {
+      for await (const chunk of streamChatResponse(activeSession.id, content, selectedFileIds)) {
         fullContent += chunk;
         setStreamingMessage(prev => prev ? { ...prev, content: fullContent } : null);
       }
@@ -111,6 +117,7 @@ export function ChatPage() {
       // Add completed assistant message
       setAllMessages(prev => [...prev, { ...assistantMessage, content: fullContent }]);
       setStreamingMessage(null);
+      loadSessionFiles(activeSession.id).catch(() => undefined);
     } catch (error) {
       console.error('Error streaming response:', error);
     } finally {
@@ -143,13 +150,11 @@ export function ChatPage() {
             >
               <Menu className="h-5 w-5" />
             </Button>
+            <AppBackButton />
             <div className="min-w-0">
               <h1 className="text-lg font-semibold text-foreground truncate">
                 {currentSession?.title || 'New Chat'}
               </h1>
-              <p className="text-xs text-muted-foreground">
-                {currentSession ? `Session ${currentSession.id.slice(0, 8)}` : 'Start a new conversation'}
-              </p>
             </div>
           </div>
 
@@ -203,12 +208,11 @@ export function ChatPage() {
                       Welcome to ContextGPT
                     </h2>
                     <p className="text-muted-foreground mb-6">
-                      Your enterprise AI assistant with long-context capabilities. Select context files from the right panel to enhance your conversations.
+                      Select files to enhance ask questions.
                     </p>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-left">
                       {[
                         { title: 'Analyze Documents', desc: 'Upload and query company files' },
-                        { title: 'Code Assistant', desc: 'Get help with technical questions' },
                         { title: 'Research Help', desc: 'Summarize and compare information' },
                         { title: 'Meeting Prep', desc: 'Generate agendas and notes' },
                       ].map((item, i) => (
@@ -266,7 +270,7 @@ export function ChatPage() {
                   </Button>
                 </div>
                 <p className="mt-2 text-xs text-muted-foreground text-center">
-                  ContextGPT may produce inaccurate information. Consider checking important facts.
+                  ContextGPT may produce inaccurate information.
                 </p>
               </div>
             </div>
@@ -274,9 +278,12 @@ export function ChatPage() {
 
           {/* Right sidebar */}
           {rightSidebarOpen && (
-            <aside className="w-80 border-l border-border bg-card/50 hidden lg:flex flex-col">
-              <ContextFilesPanel sessionId={currentSession?.id || 'default'} />
-              <LiveStatsPanel />
+            <aside className="w-80 border-l border-border bg-card/50 hidden lg:flex flex-col min-h-0">
+              <ContextFilesPanel
+                sessionId={currentSession?.id || 'default'}
+                className="h-[45%] min-h-[260px] border-b border-border"
+              />
+              <LiveStatsPanel className="flex-1" />
             </aside>
           )}
         </div>

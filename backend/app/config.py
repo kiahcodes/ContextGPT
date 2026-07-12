@@ -8,9 +8,11 @@ class Settings(BaseSettings):
     supabase_service_role_key: str
     jwt_secret: str = "change-me-for-local-dev"
     frontend_origin: str = "http://localhost:5173"
+    password_reset_token_minutes: int = 30
 
     supabase_storage_bucket: str = "company-files"
     vllm_base_url: str = "http://localhost:8000/v1"
+    vllm_metrics_url: str | None = None
     vllm_api_key: str = "EMPTY"
     vllm_model: str = "Qwen2.5-7B-Instruct"
     max_context_tokens: int = 131072

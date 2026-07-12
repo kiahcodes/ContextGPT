@@ -15,6 +15,7 @@ function App() {
         <Routes>
           <Route element={<PublicRoute />}>
             <Route path="/login" element={<LoginPage />} />
+            <Route path="/reset-password" element={<LoginPage />} />
           </Route>
 
           <Route element={<ProtectedRoute />}>
